@@ -3,6 +3,8 @@ import { promisify } from 'node:util';
 import type { GitState } from './types.js';
 
 const execFileP = promisify(execFile);
+// Without this, Windows looks for a program in the folder being viewed before it looks on PATH.
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 async function runGit(cwd: string, args: string[]): Promise<string | null> {
   try {
@@ -31,13 +33,17 @@ function parseOriginUrl(url: string | null): string | null {
 }
 
 export async function collectGitState(cwd: string): Promise<GitState | null> {
-  const inside = await runGit(cwd, ['rev-parse', '--is-inside-work-tree']);
+  const [inside, watcher] = await Promise.all([
+    runGit(cwd, ['rev-parse', '--is-inside-work-tree']),
+    // Fails, giving null, when the value is a command rather than a boolean.
+    runGit(cwd, ['config', '--type=bool', '--get', 'core.fsmonitor']),
+  ]);
   if (inside !== 'true') return null;
 
   const [branch, originUrl, status, aheadBehind] = await Promise.all([
     runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
     runGit(cwd, ['remote', 'get-url', 'origin']),
-    runGit(cwd, ['status', '--porcelain']),
+    runGit(cwd, ['-c', `core.fsmonitor=${watcher === 'true'}`, 'status', '--porcelain']),
     // ahead\tbehind. Returns null if no upstream is tracked.
     runGit(cwd, ['rev-list', '--left-right', '--count', '@{u}...HEAD']),
   ]);
@@ -45,7 +51,8 @@ export async function collectGitState(cwd: string): Promise<GitState | null> {
   if (!branch) return null;
 
   const repo = parseOriginUrl(originUrl);
-  const dirty = status !== null && status.length > 0;
+  // A status that failed or overflowed is unknown, so it is not shown as clean.
+  const dirty = status !== '';
 
   let behind = 0;
   let ahead = 0;

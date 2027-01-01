@@ -3,6 +3,8 @@ import { promisify } from 'node:util';
 import type { PrInfo, PrState } from './types.js';
 
 const execFileP = promisify(execFile);
+// Without this, Windows looks for a program in the folder being viewed before it looks on PATH.
+process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 type GhPrJson = {
   number: number;
