@@ -62,7 +62,7 @@ async function watcherSettingOfStatus(dir: string): Promise<string | undefined> 
     .filter(Boolean)
     .map((line) => JSON.parse(line) as { event: string; argv?: string[] })
     .find((e) => e.event === 'start' && e.argv?.includes('status'))?.argv;
-  return argv?.[argv.indexOf('-c') + 1];
+  return argv?.find((arg) => arg.startsWith('core.fsmonitor='));
 }
 
 test('a core.fsmonitor command is not run', async (t) => {
