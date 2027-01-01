@@ -17,6 +17,8 @@ function repoWithOneCommit(): string {
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   git(dir, 'init', '--quiet');
   git(dir, 'config', 'core.fsmonitor', 'false');
+  git(dir, 'config', 'core.excludesFile', join(dir, 'no-global-ignore'));
+  git(dir, 'config', 'status.showUntrackedFiles', 'normal');
   writeFileSync(join(dir, 'tracked.txt'), 'content');
   git(dir, 'add', 'tracked.txt');
   git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'one');
