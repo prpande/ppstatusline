@@ -6,25 +6,37 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { collectGitState } from '../src/git.ts';
 
+function git(cwd: string, ...args: string[]): void {
+  execFileSync('git', args, { cwd, windowsHide: true });
+}
+
 function repoWithOneCommit(): string {
   const dir = mkdtempSync(join(tmpdir(), 'ppstatusline-git-'));
-  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, windowsHide: true });
-  git('init', '--quiet');
+  git(dir, 'init', '--quiet');
+  git(dir, 'config', 'core.fsmonitor', 'false');
   writeFileSync(join(dir, 'tracked.txt'), 'content');
-  git('add', 'tracked.txt');
-  git('-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'one');
+  git(dir, 'add', 'tracked.txt');
+  git(dir, '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', 'commit', '--quiet', '-m', 'one');
   return dir;
 }
 
 test('reading git state leaves the index unwritten', async () => {
-  delete process.env.GIT_OPTIONAL_LOCKS;
+  // A hook's GIT_DIR or GIT_INDEX_FILE would point the fixture at a real repository.
+  for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
   const dir = repoWithOneCommit();
+  const index = join(dir, '.git', 'index');
   const stale = new Date('2001-01-01T00:00:00Z');
   utimesSync(join(dir, 'tracked.txt'), stale, stale);
-  const before = readFileSync(join(dir, '.git', 'index'));
+  const before = readFileSync(index);
 
   const state = await collectGitState(dir);
 
   assert.equal(state?.dirty, false);
-  assert.deepEqual(readFileSync(join(dir, '.git', 'index')), before);
+  assert.deepEqual(readFileSync(index), before);
+
+  git(dir, 'status', '--porcelain');
+  assert.notDeepEqual(readFileSync(index), before, 'a plain status must rewrite this index');
+
+  writeFileSync(join(dir, 'untracked.txt'), 'new');
+  assert.equal((await collectGitState(dir))?.dirty, true);
 });
