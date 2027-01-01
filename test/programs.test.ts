@@ -21,6 +21,12 @@ test('a program is found only through a full path on PATH', (t) => {
   process.env.PATH = ['.', '', '..'].join(delimiter);
   assert.equal(findProgram('tool'), null);
 
+  // Rooted but without a drive, which Node counts as absolute.
+  if (process.platform === 'win32') {
+    process.env.PATH = dir.slice(2);
+    assert.equal(findProgram('tool'), null);
+  }
+
   process.env.PATH = ['.', `"${dir}"`].join(delimiter);
   assert.equal(findProgram('tool'), file);
 });
