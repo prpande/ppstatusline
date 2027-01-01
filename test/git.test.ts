@@ -12,6 +12,9 @@ function git(cwd: string, ...args: string[]): void {
 
 function repoWithOneCommit(): string {
   const dir = mkdtempSync(join(tmpdir(), 'ppstatusline-git-'));
+  // A path that is never created, so the developer's git settings cannot change the result.
+  process.env.GIT_CONFIG_GLOBAL = join(dir, 'no-global-config');
+  process.env.GIT_CONFIG_NOSYSTEM = '1';
   git(dir, 'init', '--quiet');
   git(dir, 'config', 'core.fsmonitor', 'false');
   writeFileSync(join(dir, 'tracked.txt'), 'content');
@@ -22,7 +25,7 @@ function repoWithOneCommit(): string {
 
 test('reading git state leaves the index unwritten', async () => {
   // A hook's GIT_DIR or GIT_INDEX_FILE would point the fixture at a real repository.
-  for (const key of Object.keys(process.env)) if (key.startsWith('GIT_')) delete process.env[key];
+  for (const key of Object.keys(process.env)) if (key.toUpperCase().startsWith('GIT_')) delete process.env[key];
   const dir = repoWithOneCommit();
   const index = join(dir, '.git', 'index');
   const stale = new Date('2001-01-01T00:00:00Z');
