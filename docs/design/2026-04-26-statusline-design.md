@@ -65,7 +65,7 @@ Bar at 94% renders red; 78%/5h rate limit renders yellow.
 | `dir` | 📁 | — | full literal `payload.workspace.current_dir` (no `~` abbreviation) |
 | `repo` |  + `<owner/name>` | glyph orange `#F05133` (truecolor) | `git remote get-url origin`, parsed to `owner/name`. Handles both HTTPS (`https://github.com/owner/name.git`) and SSH (`git@github.com:owner/name.git`) URL forms; trailing `.git` stripped. Falls back to the local folder name if origin is missing or unparseable. |
 | `branch` | 🌿 + `<branch>` | — | `git rev-parse --abbrev-ref HEAD` |
-| `branch state` | `✱ ↑n ↓n` | dim by default | `git status --porcelain` + `git rev-list --count`. Symbols: `✱` = uncommitted changes present; `↑n` = n commits ahead of upstream; `↓n` = n commits behind upstream. Each symbol shows only when its count is non-zero. |
+| `branch state` | `✱ ↑n ↓n` | dim by default | `git status --porcelain` + `git rev-list --count`. Symbols: `✱` = uncommitted changes present, or `git status` could not be read; `↑n` = n commits ahead of upstream; `↓n` = n commits behind upstream. Each symbol shows only when its count is non-zero. `status` uses git's built-in file watcher when `core.fsmonitor` is true and runs no watcher command, from any config. |
 | `worktree` | 🌳 + `<name>` | — | `payload.workspace.git_worktree`. **Auto-hides when not in a linked worktree.** |
 | `pr` | 🔗 #`<n>` | open + checks passing → green; open + checks pending or failing → yellow; merged or closed → segment hides | `gh pr list --head <branch> --json number,url,state,statusCheckRollup --limit 1`. OSC 8 wrapped → clickable in Windows Terminal. |
 | `effort` | ⚡ + `<level>` | low/medium → plain; high → yellow; xhigh/max → red | `payload.effort.level` |

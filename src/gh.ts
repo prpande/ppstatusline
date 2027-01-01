@@ -1,10 +1,9 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { findProgram } from './programs.ts';
 import type { PrInfo, PrState } from './types.js';
 
 const execFileP = promisify(execFile);
-// Without this, Windows looks for a program in the folder being viewed before it looks on PATH.
-process.env.NoDefaultCurrentDirectoryInExePath = '1';
 
 type GhPrJson = {
   number: number;
@@ -38,9 +37,11 @@ export async function fetchPrInfo(
   cwd: string,
   branch: string,
 ): Promise<PrInfo | null> {
+  const gh = findProgram('gh');
+  if (!gh) return null;
   try {
     const { stdout } = await execFileP(
-      'gh',
+      gh,
       [
         'pr',
         'list',
