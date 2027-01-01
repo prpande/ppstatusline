@@ -1,13 +1,16 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { findProgram } from './programs.ts';
 import type { GitState } from './types.js';
 
 const execFileP = promisify(execFile);
 
 async function runGit(cwd: string, args: string[]): Promise<string | null> {
+  const git = findProgram('git');
+  if (!git) return null;
   try {
     // Without the flag, `status` takes index.lock to refresh the index, and a killed run leaves the lock behind.
-    const { stdout } = await execFileP('git', ['--no-optional-locks', ...args], { cwd, windowsHide: true });
+    const { stdout } = await execFileP(git, ['--no-optional-locks', ...args], { cwd, windowsHide: true });
     return stdout.trim();
   } catch {
     return null;
@@ -31,13 +34,19 @@ function parseOriginUrl(url: string | null): string | null {
 }
 
 export async function collectGitState(cwd: string): Promise<GitState | null> {
-  const inside = await runGit(cwd, ['rev-parse', '--is-inside-work-tree']);
+  const [inside, watcher] = await Promise.all([
+    runGit(cwd, ['rev-parse', '--is-inside-work-tree']),
+    runGit(cwd, ['config', '--type=bool-or-str', '--get', 'core.fsmonitor']),
+  ]);
   if (inside !== 'true') return null;
+
+  // `status` runs a command named in core.fsmonitor, so it is given only `true` or empty, which is off.
+  const fsmonitor = `core.fsmonitor=${watcher === 'true' ? 'true' : ''}`;
 
   const [branch, originUrl, status, aheadBehind] = await Promise.all([
     runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
     runGit(cwd, ['remote', 'get-url', 'origin']),
-    runGit(cwd, ['status', '--porcelain']),
+    runGit(cwd, ['-c', fsmonitor, 'status', '--porcelain']),
     // ahead\tbehind. Returns null if no upstream is tracked.
     runGit(cwd, ['rev-list', '--left-right', '--count', '@{u}...HEAD']),
   ]);
@@ -45,7 +54,8 @@ export async function collectGitState(cwd: string): Promise<GitState | null> {
   if (!branch) return null;
 
   const repo = parseOriginUrl(originUrl);
-  const dirty = status !== null && status.length > 0;
+  // A status that failed or overflowed is unknown, so it is not shown as clean.
+  const dirty = status !== '';
 
   let behind = 0;
   let ahead = 0;

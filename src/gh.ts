@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { findProgram } from './programs.ts';
 import type { PrInfo, PrState } from './types.js';
 
 const execFileP = promisify(execFile);
@@ -36,9 +37,11 @@ export async function fetchPrInfo(
   cwd: string,
   branch: string,
 ): Promise<PrInfo | null> {
+  const gh = findProgram('gh');
+  if (!gh) return null;
   try {
     const { stdout } = await execFileP(
-      'gh',
+      gh,
       [
         'pr',
         'list',
