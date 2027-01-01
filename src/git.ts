@@ -6,7 +6,8 @@ const execFileP = promisify(execFile);
 
 async function runGit(cwd: string, args: string[]): Promise<string | null> {
   try {
-    const { stdout } = await execFileP('git', args, { cwd, windowsHide: true });
+    // Without the flag, `status` takes index.lock to refresh the index, and a killed run leaves the lock behind.
+    const { stdout } = await execFileP('git', ['--no-optional-locks', ...args], { cwd, windowsHide: true });
     return stdout.trim();
   } catch {
     return null;
