@@ -55,7 +55,7 @@ Common tweaks:
 
 ## Git and PR state
 
-A filter set only in a repository's own config is not run, so files it covers can show the changes marker. The last known PR stays on the line while `gh` gives no answer.
+A filter set only in a repository's own config is not run, so files it covers can show the changes marker. The marker also shows when your own settings for such a filter differ between the repository and a submodule. The last known PR stays on the line while `gh` gives no answer.
 
 ## Rate-limit file
 
