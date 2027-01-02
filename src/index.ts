@@ -14,6 +14,16 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString('utf8');
 }
 
+const UNPRINTABLE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u061c\u200e\u200f]/g;
+
+// Removes control and direction-changing characters from every string before it is printed.
+function printable<T>(value: T): T {
+  if (typeof value === 'string') return value.replace(UNPRINTABLE, '') as T;
+  if (Array.isArray(value)) return value.map(printable) as T;
+  if (!value || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, printable(item)])) as T;
+}
+
 async function main(): Promise<void> {
   const raw = await readStdin();
   let payload: ClaudePayload;
@@ -48,7 +58,10 @@ async function main(): Promise<void> {
         })
       : null;
 
-  const ctx: RenderCtx = { payload, git, pr, config, c, icons };
+  const shownPr = printable(pr);
+  if (shownPr && typeof shownPr === 'object' && !String(shownPr.url).startsWith('https://')) shownPr.url = '';
+
+  const ctx: RenderCtx = { payload: printable(payload), git: printable(git), pr: shownPr, config, c, icons };
 
   // No truncation: Claude Code spawns us in a fixed 120-col ConPTY but
   // renders our output into its own (wider) display area on the outer

@@ -27,6 +27,14 @@ test('a program is found only through a full path on PATH', (t) => {
     assert.equal(findProgram('tool'), null);
   }
 
+  // Two leading separators with no server and share name a folder on the current drive.
+  if (process.platform === 'win32') {
+    process.env.PATH = '//';
+    assert.equal(findProgram(join(dir.slice(3), 'tool')), null);
+    process.env.PATH = `//${dir.slice(2)}`;
+    assert.equal(findProgram('tool'), null);
+  }
+
   process.env.PATH = ['.', `"${dir}"`].join(delimiter);
   assert.equal(findProgram('tool'), file);
 });
