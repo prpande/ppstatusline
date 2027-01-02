@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import {
   appendFileSync,
   copyFileSync,
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -400,11 +401,28 @@ const TRANSPORTS: Record<string, Transport> = {
     git(dir, 'config', 'protocol.ext.allow', 'always');
     git(dir, 'config', 'remote.origin.url', `ext::sh -c echo% x% >>% '${marker}';% false`);
   },
+  'a none:: remote': (dir, marker) => {
+    helperOnPath(dir, 'git-remote-none', marker);
+    git(dir, 'config', 'remote.origin.url', 'none::x');
+  },
+  'a remote with an empty helper name': (dir, marker) => {
+    helperOnPath(dir, 'git-remote-', marker);
+    git(dir, 'config', 'remote.origin.url', '::x');
+  },
 };
+
+function helperOnPath(dir: string, name: string, marker: string): void {
+  const bin = join(dir, '.git', 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, name), `#!/bin/sh\necho x >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+  process.env.PATH = `${bin}${delimiter}${process.env.PATH}`;
+}
 
 for (const [name, setUp] of Object.entries(TRANSPORTS)) {
   test(`a missing object is not fetched through ${name}`, async (t) => {
     const { dir, marker } = fixture(t);
+    const { PATH } = process.env;
+    t.after(() => Object.assign(process.env, { PATH }));
     const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).trim();
     writeFileSync(join(dir, 'staged.txt'), 'new');
     git(dir, 'add', 'staged.txt');
@@ -443,7 +461,7 @@ test('every git call turns off transports, lazy fetch and implicit bare reposito
   for (const call of calls) {
     assert.deepEqual(call.argv?.slice(1, 4), ['--no-optional-locks', '-c', 'safe.bareRepository=explicit']);
     const env = events.filter((e) => e.event === 'def_param' && e.sid === call.sid).map((e) => `${e.param}=${e.value}`);
-    assert.ok(env.includes('GIT_ALLOW_PROTOCOL=none'), call.argv?.join(' '));
+    assert.ok(env.includes(`GIT_ALLOW_PROTOCOL=${'x'.repeat(256)}`), call.argv?.join(' '));
     assert.ok(env.includes('GIT_NO_LAZY_FETCH=1'), call.argv?.join(' '));
   }
 });
@@ -607,3 +625,25 @@ for (const [name, untracked] of [
     assert.equal(statuses.length, 1);
   });
 }
+
+test('at most 8 submodule reads run at a time', async (t) => {
+  const { dir, marker } = fixture(t);
+  const source = fixture(t);
+  const count = 40;
+  for (let i = 0; i < count; i++) cpSync(source.dir, join(dir, `sub${i}`), { recursive: true });
+  commitAll(dir);
+
+  const { dirty, events, starts } = await tracedState(dir, marker('trace'));
+
+  assert.equal(dirty, false);
+  const reads = new Set(starts.filter((e) => e.argv?.includes('--get-regexp') || e.argv?.includes('ls-files')).map((e) => e.sid));
+  assert.equal(reads.size, 2 * (count + 1));
+  let running = 0;
+  let most = 0;
+  for (const { event, sid } of events) {
+    if (!reads.has(sid) || (event !== 'start' && event !== 'exit')) continue;
+    running += event === 'start' ? 1 : -1;
+    most = Math.max(most, running);
+  }
+  assert.ok(most <= 8, `${most} reads ran at once`);
+});

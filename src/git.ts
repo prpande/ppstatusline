@@ -43,6 +43,25 @@ async function runGit(cwd: string, args: string[]): Promise<string | null> {
   }
 }
 
+function limiter(max: number) {
+  let free = max;
+  const waiting: (() => void)[] = [];
+  return async <T>(task: () => Promise<T>): Promise<T> => {
+    if (free > 0) free--;
+    else await new Promise<void>((resolve) => waiting.push(resolve));
+    try {
+      return await task();
+    } finally {
+      const next = waiting.shift();
+      if (next) next();
+      else free++;
+    }
+  };
+}
+
+// Held around one git read, never around the walk below it, which would deadlock.
+const submoduleRead = limiter(8);
+
 type FilterSetting = { scope: string; name: string; key: string; value: string | undefined };
 
 const USER_SCOPES = new Set(['system', 'global', 'command']);
@@ -98,7 +117,10 @@ async function submoduleFilterSettings(root: string, paths: string[], depth: num
       .map(async (dir) => {
         if (depth >= MAX_SUBMODULE_DEPTH) throw new Error('submodules nested too deeply');
         const env = submoduleEnv();
-        const [own, below] = await Promise.all([filterSettingsOf(dir, env), submodulesOf(dir, env)]);
+        const [own, below] = await Promise.all([
+          submoduleRead(() => filterSettingsOf(dir, env)),
+          submoduleRead(() => submodulesOf(dir, env)),
+        ]);
         return [...(await submoduleFilterSettings(dir, below, depth + 1)), ...own];
       }),
   );

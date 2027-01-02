@@ -84,5 +84,5 @@ test('gh is started with transports and lazy fetch off', async (t) => {
 
   await fetchPrInfo(dir, 'main');
 
-  assert.equal(readFileSync(join(dir, 'env'), 'utf8'), 'none 1');
+  assert.equal(readFileSync(join(dir, 'env'), 'utf8'), `${'x'.repeat(256)} 1`);
 });
