@@ -85,22 +85,26 @@ async function submodulesOf(dir: string, env: NodeJS.ProcessEnv): Promise<string
   return [...paths];
 }
 
-// The filter settings of a work tree and of every checked-out submodule, the work tree's own last.
-async function collectFilterSettings(
-  dir: string,
-  top: string | Promise<string>,
-  env: NodeJS.ProcessEnv,
-  depth: number,
-): Promise<FilterSetting[]> {
-  if (depth > MAX_SUBMODULE_DEPTH) throw new Error('submodules nested too deeply');
-  const [root, own, paths] = await Promise.all([top, filterSettingsOf(dir, env), submodulesOf(dir, env)]);
+// The filter settings of every checked-out submodule below a work tree, each one's own after those below it.
+async function submoduleFilterSettings(root: string, paths: string[], depth: number): Promise<FilterSetting[]> {
   const nested = await Promise.all(
     paths
       .map((path) => join(root, path))
-      .filter((path) => existsSync(join(path, '.git')))
-      .map((path) => collectFilterSettings(path, path, submoduleEnv(), depth + 1)),
+      .filter((dir) => existsSync(join(dir, '.git')))
+      .map(async (dir) => {
+        if (depth >= MAX_SUBMODULE_DEPTH) throw new Error('submodules nested too deeply');
+        const env = submoduleEnv();
+        const [own, below] = await Promise.all([filterSettingsOf(dir, env), submodulesOf(dir, env)]);
+        return [...(await submoduleFilterSettings(dir, below, depth + 1)), ...own];
+      }),
   );
-  return [...nested.flat(), ...own];
+  return nested.flat();
+}
+
+// A failed check counts as a difference, which costs only the full `status`.
+async function indexDiffersFromHead(cwd: string): Promise<boolean> {
+  const args = ['-c', 'core.fsmonitor=', '-c', 'core.longpaths=true', 'diff-index', '--cached', '--quiet', '--ignore-submodules=none', 'HEAD'];
+  return (await runGit(cwd, args)) === null;
 }
 
 // `-c` arguments that leave `status` only the filter commands set by the user.
@@ -125,10 +129,26 @@ function filterOverrides(settings: FilterSetting[]): string[] {
   return args;
 }
 
-async function readStatus(cwd: string, settings: Promise<FilterSetting[]>, fsmonitor: string): Promise<string | null> {
+type StatusInputs = {
+  top: Promise<string>;
+  own: Promise<FilterSetting[]>;
+  gitlinks: Promise<string[]>;
+  staged: Promise<boolean>;
+};
+
+async function readStatus(cwd: string, { top, own, gitlinks, staged }: StatusInputs, fsmonitor: string): Promise<string | null> {
+  const status = (settings: FilterSetting[], ...options: string[]) =>
+    runGit(cwd, ['-c', fsmonitor, '-c', 'core.longpaths=true', ...filterOverrides(settings), 'status', '--porcelain', ...options]);
   try {
-    const overrides = filterOverrides(await settings);
-    return await runGit(cwd, ['-c', fsmonitor, '-c', 'core.longpaths=true', ...overrides, 'status', '--porcelain']);
+    const ownSettings = await own;
+    // This one enters no submodule, so it needs no submodule's filter settings.
+    const first = await status(ownSettings, '--ignore-submodules=all');
+    if (first !== '') return first;
+    const paths = await gitlinks;
+    // A staged removal of a submodule leaves no gitlink in the listing, and the first `status` hides it.
+    if (paths.length === 0 && !(await staged)) return first;
+    const nested = await submoduleFilterSettings(await top, paths, 0);
+    return await status([...nested, ...ownSettings]);
   } catch {
     return null;
   }
@@ -157,9 +177,12 @@ export async function collectGitState(cwd: string): Promise<GitState | null> {
     () => '',
   );
   // Started before the top folder is known, so `status` does not wait for one more round of calls.
-  const filters = collectFilterSettings(cwd, topLevel, gitEnv(), 0);
-  // A failure is handled where `status` awaits it; outside a work tree nothing does.
-  filters.catch(() => {});
+  const own = filterSettingsOf(cwd, gitEnv());
+  const gitlinks = submodulesOf(cwd, gitEnv());
+  const staged = indexDiffersFromHead(cwd);
+  // A failure is handled where `status` awaits it; not every path gets there.
+  own.catch(() => {});
+  gitlinks.catch(() => {});
   const [top, watcher] = await Promise.all([topLevel, runGit(cwd, ['config', '--type=bool-or-str', '--get', 'core.fsmonitor'])]);
   if (!top) return null;
 
@@ -169,7 +192,7 @@ export async function collectGitState(cwd: string): Promise<GitState | null> {
   const [branch, originUrl, status, aheadBehind] = await Promise.all([
     runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
     runGit(cwd, ['remote', 'get-url', 'origin']),
-    readStatus(cwd, filters, fsmonitor),
+    readStatus(cwd, { top: topLevel, own, gitlinks, staged }, fsmonitor),
     // ahead\tbehind. Returns null if no upstream is tracked.
     runGit(cwd, ['rev-list', '--left-right', '--count', '@{u}...HEAD']),
   ]);

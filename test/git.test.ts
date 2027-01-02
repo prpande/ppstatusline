@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, join, resolve } from 'node:path';
 import { collectGitState } from '../src/git.ts';
 
 function git(cwd: string, ...args: string[]): void {
@@ -419,3 +419,124 @@ test('a change under a long path shows the marker', { skip: process.platform !==
 
   assert.equal((await collectGitState(dir))?.dirty, true);
 });
+
+function withSubmodule(t: TestContext) {
+  const inner = fixture(t);
+  const outer = fixture(t);
+  return { ...outer, sub: addSubmodule(outer.dir, inner.dir, 'sub') };
+}
+
+async function dirtyOf(dir: string): Promise<boolean | undefined> {
+  return (await collectGitState(dir))?.dirty;
+}
+
+test('a change inside a submodule shows the marker and the submodule filter is not run', async (t) => {
+  const { dir, sub, marker, command } = withSubmodule(t);
+  assert.equal(await dirtyOf(dir), false);
+  const attributes = execFileSync('git', ['rev-parse', '--git-path', 'info/attributes'], { cwd: sub, encoding: 'utf8' }).trim();
+  writeFileSync(resolve(sub, attributes), '*.txt filter=f\n');
+  git(sub, 'config', 'filter.f.clean', command('ran'));
+  // The same size as before, so git has to read the content to see the change.
+  writeFileSync(join(sub, 'tracked.txt'), 'CONTENT');
+  changeStat(join(sub, 'tracked.txt'));
+
+  assert.equal(await dirtyOf(dir), true);
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+test('a moved or staged submodule commit shows the marker', async (t) => {
+  const { dir, sub } = withSubmodule(t);
+  git(sub, ...IDENTITY, 'commit', '--quiet', '--allow-empty', '-m', 'two');
+  assert.equal(await dirtyOf(dir), true);
+
+  git(dir, 'add', 'sub');
+  assert.equal(await dirtyOf(dir), true);
+});
+
+test('a submodule whose folder is deleted shows the marker', async (t) => {
+  const { dir, sub } = withSubmodule(t);
+  remove(sub);
+
+  assert.equal(await dirtyOf(dir), true);
+});
+
+test('a staged removal of the last gitlink shows the marker', async (t) => {
+  const { dir, sub } = withSubmodule(t);
+  git(dir, 'rm', '--quiet', '-f', '.gitmodules');
+  commitAll(dir);
+  assert.equal(await dirtyOf(dir), false);
+  git(dir, 'update-index', '--force-remove', 'sub');
+  remove(sub);
+
+  assert.equal(await dirtyOf(dir), true);
+});
+
+type Call = { event: string; sid: string; argv?: string[] };
+
+async function tracedState(dir: string, trace: string) {
+  process.env.GIT_TRACE2_EVENT = trace;
+  let dirty: boolean | undefined;
+  try {
+    dirty = await dirtyOf(dir);
+  } finally {
+    delete process.env.GIT_TRACE2_EVENT;
+  }
+  const events = readFileSync(trace, 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as Call);
+  // A `/` in the id marks a git started by another git.
+  const starts = events.filter((e) => e.event === 'start' && !e.sid.includes('/'));
+  return { dirty, events, statuses: starts.filter((e) => e.argv?.includes('status')), starts };
+}
+
+test('a work tree without a gitlink runs one status, which enters no submodule', async (t) => {
+  const { dir, marker } = fixture(t);
+
+  const { dirty, statuses } = await tracedState(dir, marker('trace'));
+
+  assert.equal(dirty, false);
+  assert.equal(statuses.length, 1);
+  assert.ok(statuses[0]!.argv!.includes('--ignore-submodules=all'));
+});
+
+test('the second status starts only after every listing, without a submodule filter', async (t) => {
+  const { dir, sub, marker, command } = withSubmodule(t);
+  git(sub, 'config', 'filter.f.clean', command('ran'));
+
+  const { events, statuses, starts } = await tracedState(dir, marker('trace'));
+
+  assert.equal(statuses.length, 2);
+  assert.ok(!statuses[1]!.argv!.includes('--ignore-submodules=all'));
+  assert.ok(statuses[1]!.argv!.includes('filter.f.clean='));
+  const listings = starts.filter((e) => e.argv?.includes('ls-files'));
+  assert.equal(listings.length, 2);
+  const secondStart = events.indexOf(events.find((e) => e.event === 'start' && e.sid === statuses[1]!.sid)!);
+  for (const listing of listings) {
+    const end = events.findIndex((e) => e.event === 'exit' && e.sid === listing.sid);
+    assert.ok(end >= 0 && end < secondStart);
+  }
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+// A gitlink name holding U+FFFD is refused by the listing, while `status` reads it.
+for (const [name, untracked] of [
+  ['an empty', false],
+  ['a non-empty', true],
+] as const) {
+  test(`a failed listing with ${name} first status shows the marker and runs no second status`, async (t) => {
+    const { dir, marker } = fixture(t);
+    const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: dir, encoding: 'utf8' }).trim();
+    git(dir, 'update-index', '--add', '--cacheinfo', `160000,${head},bad\ufffd`);
+    git(dir, ...IDENTITY, 'commit', '--quiet', '-m', 'gitlink');
+    mkdirSync(join(dir, 'bad\ufffd'));
+    if (untracked) writeFileSync(join(dir, 'untracked.txt'), 'new');
+    const first = execFileSync('git', ['status', '--porcelain', '--ignore-submodules=all'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(first !== '', untracked);
+
+    const { dirty, statuses } = await tracedState(dir, marker('trace'));
+
+    assert.equal(dirty, true);
+    assert.equal(statuses.length, 1);
+  });
+}
