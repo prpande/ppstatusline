@@ -7,19 +7,24 @@ import type { GitState } from './types.js';
 
 const execFileP = promisify(execFile);
 
+// Windows reads a variable name in any letter case.
+function deleteVariables(env: NodeJS.ProcessEnv, names: string[]): void {
+  for (const key of Object.keys(env)) if (names.includes(process.platform === 'win32' ? key.toUpperCase() : key)) delete env[key];
+}
+
 function gitEnv(): NodeJS.ProcessEnv {
   const env = offlineEnv();
   // It makes `git config` read that one file instead of the repository's.
-  delete env.GIT_CONFIG;
+  deleteVariables(env, ['GIT_CONFIG']);
   // Each changes what a pathspec such as `:/` matches.
-  for (const key of ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']) delete env[key];
+  deleteVariables(env, ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']);
   return env;
 }
 
 // git drops these when it enters a submodule, so the caller's values must not point a submodule read elsewhere.
 function submoduleEnv(): NodeJS.ProcessEnv {
   const env = gitEnv();
-  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']) delete env[key];
+  deleteVariables(env, ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']);
   return env;
 }
 
@@ -108,8 +113,8 @@ async function submodulesOf(dir: string, env: NodeJS.ProcessEnv): Promise<string
   return [...paths];
 }
 
-// The filter settings of every checked-out submodule below a work tree, each one's own after those below it.
-async function submoduleFilterSettings(root: string, paths: string[], depth: number): Promise<FilterSetting[]> {
+// The filter settings of every checked-out submodule below a work tree, one list for each.
+async function submoduleFilterSettings(root: string, paths: string[], depth: number): Promise<FilterSetting[][]> {
   const nested = await Promise.all(
     paths
       .map((path) => join(root, path))
@@ -121,7 +126,7 @@ async function submoduleFilterSettings(root: string, paths: string[], depth: num
           submoduleRead(() => filterSettingsOf(dir, env)),
           submoduleRead(() => submodulesOf(dir, env)),
         ]);
-        return [...(await submoduleFilterSettings(dir, below, depth + 1)), ...own];
+        return [own, ...(await submoduleFilterSettings(dir, below, depth + 1))];
       }),
   );
   return nested.flat();
@@ -134,13 +139,24 @@ async function indexDiffersFromHead(cwd: string): Promise<boolean> {
 }
 
 // `-c` arguments that leave `status` only the filter commands set by the user.
-function filterOverrides(settings: FilterSetting[]): string[] {
+function filterOverrides(workTrees: FilterSetting[][]): string[] {
+  const settings = workTrees.flat();
   const refused = new Set(settings.filter((s) => !USER_SCOPES.has(s.scope)).map((s) => s.name));
   const args: string[] = [];
   for (const name of refused) {
     if (name.includes('=')) throw new Error('filter name cannot be overridden');
     const named = settings.filter((s) => s.name === name);
-    const user = (key: string) => named.filter((s) => s.key === key && USER_SCOPES.has(s.scope)).at(-1);
+    const userOf = (list: FilterSetting[], key: string) =>
+      list.filter((s) => s.name === name && s.key === key && USER_SCOPES.has(s.scope)).at(-1);
+    // One set of overrides reaches every work tree, so the user's settings must be the same in all of them.
+    for (const key of ['clean', 'process', 'required']) {
+      const values = workTrees.map((list) => {
+        const setting = userOf(list, key);
+        return setting ? JSON.stringify([setting.value ?? null]) : 'absent';
+      });
+      if (new Set(values).size > 1) throw new Error('filter differs between work trees');
+    }
+    const user = (key: string) => userOf(settings, key);
     const clean = user('clean')?.value ?? '';
     const processCommand = user('process')?.value ?? '';
     // git ignores `clean` once `process` is set, even to empty, so `process` is passed only when some scope has it.
@@ -163,18 +179,18 @@ type StatusInputs = {
 };
 
 async function readStatus(cwd: string, { top, own, gitlinks, staged }: StatusInputs, fsmonitor: string): Promise<string | null> {
-  const status = (settings: FilterSetting[], ...options: string[]) =>
-    runGit(cwd, ['-c', fsmonitor, '-c', 'core.longpaths=true', ...filterOverrides(settings), 'status', '--porcelain', ...options]);
+  const status = (workTrees: FilterSetting[][], ...options: string[]) =>
+    runGit(cwd, ['-c', fsmonitor, '-c', 'core.longpaths=true', ...filterOverrides(workTrees), 'status', '--porcelain', ...options]);
   try {
     const ownSettings = await own;
     // This one enters no submodule, so it needs no submodule's filter settings.
-    const first = await status(ownSettings, '--ignore-submodules=all');
+    const first = await status([ownSettings], '--ignore-submodules=all');
     if (first !== '') return first;
     const paths = await gitlinks;
     // A staged removal of a submodule leaves no gitlink in the listing, and the first `status` hides it.
     if (paths.length === 0 && !(await staged)) return first;
     const nested = await submoduleFilterSettings(await top, paths, 0);
-    return await status([...nested, ...ownSettings]);
+    return await status([ownSettings, ...nested]);
   } catch {
     return null;
   }

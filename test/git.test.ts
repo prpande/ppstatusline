@@ -647,3 +647,59 @@ test('at most 8 submodule reads run at a time', async (t) => {
   }
   assert.ok(most <= 8, `${most} reads ran at once`);
 });
+
+const WINDOWS_ONLY = { skip: process.platform !== 'win32' };
+
+test('a lower-case git_config from the caller does not change which filters are read', WINDOWS_ONLY, async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  git(dir, 'config', 'filter.f.clean', command('ran'));
+  t.after(() => {
+    delete process.env.git_config;
+  });
+  process.env.git_config = join(dir, 'no-config');
+
+  await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+test('a lower-case git_dir from the caller does not change which submodule filters are read', WINDOWS_ONLY, async (t) => {
+  const { dir, marker } = submoduleWithFilter(t);
+  t.after(() => {
+    delete process.env.git_dir;
+  });
+  process.env.git_dir = join(dir, '.git');
+
+  await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+test('a submodule with its own user filter command is not compared through the parent command', async (t) => {
+  const inner = fixture(t);
+  writeFileSync(join(inner.dir, '.gitattributes'), 'f filter=x\n');
+  writeFileSync(join(inner.dir, 'f'), 'CONTENT');
+  commitAll(inner.dir);
+  const outer = fixture(t);
+  const sub = addSubmodule(outer.dir, inner.dir, 'sub');
+  writeFileSync(join(sub, 'f'), 'content');
+  changeStat(join(sub, 'f'));
+  const upper = outer.marker('upper.cjs');
+  writeFileSync(upper, "process.stdout.write(require('fs').readFileSync(0, 'utf8').toUpperCase());\n");
+  const passThrough = outer.marker('pass-through');
+  git(outer.dir, 'config', '--file', passThrough, 'filter.x.clean', 'cat');
+  globalConfig(
+    outer.dir,
+    ['filter.x.clean', `'${slashed(process.execPath)}' '${slashed(upper)}'`],
+    ['includeIf.gitdir:**/.git/modules/sub.path', slashed(passThrough)],
+  );
+  git(outer.dir, 'config', 'filter.x.clean', outer.command('repo-ran'));
+  const plain = execFileSync('git', ['--no-optional-locks', 'status', '--porcelain'], { cwd: sub, encoding: 'utf8' });
+  assert.notEqual(plain, '', 'a plain status in the submodule must see the change');
+
+  const dirty = await dirtyOf(outer.dir);
+
+  assert.equal(existsSync(outer.marker('repo-ran')), false);
+  assert.equal(dirty, true);
+});
