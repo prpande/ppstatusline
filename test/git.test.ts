@@ -703,3 +703,76 @@ test('a submodule with its own user filter command is not compared through the p
   assert.equal(existsSync(outer.marker('repo-ran')), false);
   assert.equal(dirty, true);
 });
+
+// Global settings that apply only inside the git folder of one submodule.
+function onlyInSubmodule(outer: ReturnType<typeof fixture>, name: string, key: string, value: string): [string, string] {
+  const file = outer.marker(`settings-of-${name}`);
+  git(outer.dir, 'config', '--file', file, key, value);
+  return [`includeIf.gitdir:**/.git/modules/${name}.path`, slashed(file)];
+}
+
+test('submodules with different user clean commands show the marker', async (t) => {
+  const inner = fixture(t);
+  writeFileSync(join(inner.dir, 'a.txt'), 'B');
+  commitAll(inner.dir);
+  const outer = fixture(t);
+  addSubmodule(outer.dir, inner.dir, 's');
+  const edited = addSubmodule(outer.dir, inner.dir, 't');
+  for (const name of ['s', 't']) writeFileSync(join(outer.dir, '.git', 'modules', name, 'info', 'attributes'), '*.txt filter=f\n');
+  writeFileSync(join(edited, 'a.txt'), 'b');
+  changeStat(join(edited, 'a.txt'));
+  const upper = outer.marker('upper-b.cjs');
+  writeFileSync(upper, "process.stdout.write(require('fs').readFileSync(0, 'utf8').replace('b', 'B'));\n");
+  // The command that hides the edit belongs to the submodule listed last, whose setting git would be given.
+  globalConfig(
+    outer.dir,
+    onlyInSubmodule(outer, 's', 'filter.f.clean', 'cat'),
+    onlyInSubmodule(outer, 't', 'filter.f.clean', `'${slashed(process.execPath)}' '${slashed(upper)}'`),
+  );
+  git(outer.dir, 'config', 'filter.f.required', 'false');
+
+  assert.equal(await dirtyOf(outer.dir), true);
+});
+
+// The user has one clean command everywhere, and one more setting that applies in the submodule only.
+function submoduleWithOwnSetting(t: TestContext, key: string, value: (outer: ReturnType<typeof fixture>) => string) {
+  const inner = fixture(t);
+  useFilter(inner.dir, 'f');
+  const outer = fixture(t);
+  const sub = addSubmodule(outer.dir, inner.dir, 'sub');
+  changeStat(join(sub, 'tracked.txt'));
+  globalConfig(outer.dir, ['filter.f.clean', 'cat'], onlyInSubmodule(outer, 'sub', key, value(outer)));
+  git(outer.dir, 'config', 'filter.f.required', 'false');
+  return outer;
+}
+
+test('a user process command that only a submodule has shows the marker and is not run', async (t) => {
+  const { dir, marker } = submoduleWithOwnSetting(t, 'filter.f.process', (outer) => outer.command('ran'));
+
+  const dirty = await dirtyOf(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(dirty, true);
+});
+
+test('a user required setting that only a submodule has shows the marker', async (t) => {
+  const { dir } = submoduleWithOwnSetting(t, 'filter.f.required', () => 'true');
+
+  assert.equal(await dirtyOf(dir), true);
+});
+
+test('a filter from the work tree settings is not run', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  git(dir, 'config', 'extensions.worktreeConfig', 'true');
+  git(dir, 'config', '--worktree', 'filter.f.clean', command('ran'));
+  git(dir, '--no-optional-locks', 'status', '--porcelain');
+  assert.equal(existsSync(marker('ran')), true, 'a plain status must run this command');
+  rmSync(marker('ran'));
+  changeStat(join(dir, 'tracked.txt'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(state?.dirty, true);
+});
