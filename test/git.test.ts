@@ -1,7 +1,17 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { collectGitState } from '../src/git.ts';
@@ -19,7 +29,7 @@ function repoWithOneCommit(): string {
   for (const key of Object.keys(process.env)) if (key.toUpperCase().startsWith('GIT_')) delete process.env[key];
   const dir = mkdtempSync(join(tmpdir(), 'ppstatusline-git-'));
   // A path that is never created, so the developer's git settings cannot change the result.
-  process.env.HOME = process.env.XDG_CONFIG_HOME = join(dir, 'no-home');
+  process.env.HOME = process.env.USERPROFILE = process.env.XDG_CONFIG_HOME = join(dir, 'no-home');
   process.env.GIT_CONFIG_NOSYSTEM = '1';
   git(dir, 'init', '--quiet');
   git(dir, 'config', 'core.fsmonitor', 'false');
@@ -133,4 +143,279 @@ test('git is not taken from the viewed folder', { skip: process.platform !== 'wi
 
   process.env.PATH = `.${delimiter}${PATH}`;
   assert.notEqual(await collectGitState(dir), null);
+});
+
+const IDENTITY = ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false'];
+
+function commitAll(dir: string): void {
+  git(dir, 'add', '-A');
+  git(dir, ...IDENTITY, 'commit', '--quiet', '-m', 'next');
+}
+
+// Forward slashes, so the path survives the shell that git starts a configured command in.
+function slashed(path: string): string {
+  return path.replaceAll('\\', '/');
+}
+
+function fixture(t: TestContext): { dir: string; marker: (name: string) => string; command: (name: string) => string } {
+  const dir = repoWithOneCommit();
+  t.after(() => remove(dir));
+  const marker = (name: string): string => join(dir, '.git', name);
+  return { dir, marker, command: (name) => `echo x >> '${slashed(marker(name))}'; cat` };
+}
+
+function changeStat(path: string): void {
+  const stale = new Date('2001-01-01T00:00:00Z');
+  utimesSync(path, stale, stale);
+}
+
+function useFilter(dir: string, name: string): void {
+  writeFileSync(join(dir, '.gitattributes'), `*.txt filter=${name}\n`);
+  commitAll(dir);
+  changeStat(join(dir, 'tracked.txt'));
+}
+
+function globalConfig(dir: string, ...pairs: [string, string][]): void {
+  mkdirSync(join(dir, '.git', 'home'), { recursive: true });
+  process.env.HOME = process.env.USERPROFILE = join(dir, '.git', 'home');
+  for (const [key, value] of pairs) git(dir, 'config', '--global', key, value);
+}
+
+for (const kind of ['clean', 'process']) {
+  test(`a ${kind} filter from the repository is not run`, async (t) => {
+    const { dir, marker, command } = fixture(t);
+    useFilter(dir, 'Made.Up');
+    git(dir, 'config', `filter.Made.Up.${kind}`, command('ran'));
+
+    const state = await collectGitState(dir);
+
+    assert.equal(existsSync(marker('ran')), false);
+    assert.equal(state?.dirty, true);
+  });
+}
+
+function addSubmodule(parent: string, source: string, name: string): string {
+  git(parent, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', slashed(source), name);
+  commitAll(parent);
+  return join(parent, name);
+}
+
+function submoduleWithFilter(t: TestContext) {
+  const inner = fixture(t);
+  useFilter(inner.dir, 'f');
+  const middle = fixture(t);
+  addSubmodule(middle.dir, inner.dir, 'inner');
+  const outer = fixture(t);
+  const mid = addSubmodule(outer.dir, middle.dir, 'mid');
+  git(mid, '-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'update', '--init');
+  const deepest = join(mid, 'inner');
+  git(deepest, 'config', 'filter.f.clean', outer.command('ran'));
+  changeStat(join(deepest, 'tracked.txt'));
+  return outer;
+}
+
+test('a filter from a nested submodule is not run', async (t) => {
+  const { dir, marker } = submoduleWithFilter(t);
+  const below = join(dir, 'below');
+  mkdirSync(below);
+
+  const state = await collectGitState(below);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
+test('git variables from the caller do not change which filters are read', async (t) => {
+  const { dir, marker } = submoduleWithFilter(t);
+  t.after(() => {
+    delete process.env.GIT_DIR;
+    delete process.env.GIT_WORK_TREE;
+    delete process.env.GIT_CONFIG;
+  });
+  process.env.GIT_DIR = join(dir, '.git');
+  process.env.GIT_WORK_TREE = dir;
+  process.env.GIT_CONFIG = join(dir, 'no-config');
+
+  await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+test('a filter from the user settings is still run', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  globalConfig(dir, ['filter.f.clean', command('user-ran')], ['filter.f.required', 'true']);
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('user-ran')), true);
+  assert.equal(state?.dirty, false);
+});
+
+test('the user clean filter runs when the repository names the same filter', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  globalConfig(dir, ['filter.f.clean', command('user-ran')]);
+  git(dir, 'config', 'filter.f.clean', command('repo-ran'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('repo-ran')), false);
+  assert.equal(existsSync(marker('user-ran')), true);
+  assert.equal(state?.dirty, false);
+});
+
+test('the user process filter runs when the repository names the same filter', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  globalConfig(dir, ['filter.f.process', command('user-ran')]);
+  git(dir, 'config', 'filter.f.process', command('repo-ran'));
+
+  await collectGitState(dir);
+
+  assert.equal(existsSync(marker('repo-ran')), false);
+  assert.equal(existsSync(marker('user-ran')), true);
+});
+
+// git ignores a clean command once a process setting exists, even an empty one.
+test('a repository process filter over a user clean filter does not read as clean', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  writeFileSync(join(dir, '.gitattributes'), '*.txt filter=f\n');
+  commitAll(dir);
+  globalConfig(dir, ['filter.f.clean', 'tr a-z A-Z']);
+  git(dir, 'config', 'filter.f.process', command('repo-ran'));
+  changeStat(join(dir, 'tracked.txt'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('repo-ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
+test('a filter name that cannot be overridden leaves status unrun', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'a=b');
+  git(dir, 'config', 'filter.a=b.clean', command('ran'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
+test('submodules nested past 20 levels do not show as clean', async (t) => {
+  const { dir } = fixture(t);
+  const levels = [dir];
+  for (let i = 1; i <= 21; i++) {
+    const level = join(levels[i - 1]!, 'm');
+    mkdirSync(level);
+    git(level, 'init', '--quiet');
+    levels.push(level);
+  }
+  for (let i = 21; i >= 1; i--) {
+    writeFileSync(join(levels[i]!, 'file'), 'x');
+    commitAll(levels[i]!);
+  }
+  commitAll(dir);
+  git(dir, 'status', '--porcelain');
+
+  assert.equal((await collectGitState(levels[1]!))?.dirty, false);
+  assert.equal((await collectGitState(dir))?.dirty, true);
+});
+
+type Transport = (dir: string, marker: string) => void;
+
+const TRANSPORTS: Record<string, Transport> = {
+  uploadpack: (dir, marker) => {
+    git(dir, 'config', 'remote.origin.url', slashed(dir));
+    git(dir, 'config', 'remote.origin.uploadpack', `echo x >> '${marker}'; false`);
+  },
+  'core.sshCommand': (dir, marker) => {
+    git(dir, 'config', 'remote.origin.url', 'ssh://example.invalid/r');
+    git(dir, 'config', 'core.sshCommand', `echo x >> '${marker}'; false`);
+  },
+  'core.gitProxy': (dir, marker) => {
+    const proxy = join(dir, '.git', 'proxy.sh');
+    writeFileSync(proxy, `#!/bin/sh\necho x >> '${marker}'\nexit 1\n`, { mode: 0o755 });
+    git(dir, 'config', 'remote.origin.url', 'git://example.invalid/r');
+    git(dir, 'config', 'core.gitProxy', slashed(proxy));
+  },
+  'an ext:: remote': (dir, marker) => {
+    git(dir, 'config', 'protocol.ext.allow', 'always');
+    git(dir, 'config', 'remote.origin.url', `ext::sh -c echo% x% >>% '${marker}';% false`);
+  },
+};
+
+for (const [name, setUp] of Object.entries(TRANSPORTS)) {
+  test(`a missing object is not fetched through ${name}`, async (t) => {
+    const { dir, marker } = fixture(t);
+    const tree = execFileSync('git', ['rev-parse', 'HEAD^{tree}'], { cwd: dir, encoding: 'utf8' }).trim();
+    writeFileSync(join(dir, 'staged.txt'), 'new');
+    git(dir, 'add', 'staged.txt');
+    git(dir, 'config', 'core.repositoryformatversion', '1');
+    git(dir, 'config', 'extensions.partialClone', 'origin');
+    git(dir, 'config', 'remote.origin.promisor', 'true');
+    setUp(dir, slashed(marker('ran')));
+    rmSync(join(dir, '.git', 'objects', tree.slice(0, 2), tree.slice(2)), { force: true });
+    assert.throws(() => execFileSync('git', ['--no-optional-locks', 'status'], { cwd: dir, stdio: 'ignore' }));
+    assert.equal(existsSync(marker('ran')), true, 'a plain status must run this command');
+    rmSync(marker('ran'));
+
+    await collectGitState(dir);
+
+    assert.equal(existsSync(marker('ran')), false);
+  });
+}
+
+test('every git call turns off transports, lazy fetch and implicit bare repositories', async (t) => {
+  const { dir, marker } = fixture(t);
+  t.after(() => {
+    delete process.env.GIT_TRACE2_EVENT;
+    delete process.env.GIT_TRACE2_ENV_VARS;
+  });
+  process.env.GIT_TRACE2_EVENT = marker('trace');
+  process.env.GIT_TRACE2_ENV_VARS = 'GIT_ALLOW_PROTOCOL,GIT_NO_LAZY_FETCH';
+
+  await collectGitState(dir);
+
+  const events = readFileSync(marker('trace'), 'utf8')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line) as { event: string; sid: string; argv?: string[]; param?: string; value?: string });
+  const calls = events.filter((e) => e.event === 'start' && !e.sid.includes('/'));
+  assert.ok(calls.length > 1);
+  for (const call of calls) {
+    assert.deepEqual(call.argv?.slice(1, 4), ['--no-optional-locks', '-c', 'safe.bareRepository=explicit']);
+    const env = events.filter((e) => e.event === 'def_param' && e.sid === call.sid).map((e) => `${e.param}=${e.value}`);
+    assert.ok(env.includes('GIT_ALLOW_PROTOCOL=none'), call.argv?.join(' '));
+    assert.ok(env.includes('GIT_NO_LAZY_FETCH=1'), call.argv?.join(' '));
+  }
+});
+
+test('a bare repository layout committed in a subfolder is not used', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  const inner = join(dir, 'inner');
+  git(dir, '-c', 'protocol.file.allow=always', 'clone', '--quiet', '--bare', '--no-hardlinks', dir, inner);
+  for (const folder of ['refs', 'wt']) {
+    mkdirSync(join(inner, folder), { recursive: true });
+    writeFileSync(join(inner, folder, 'keep'), '');
+  }
+  writeFileSync(join(inner, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n\tworktree = wt\n');
+  appendFileSync(join(inner, 'config'), `\tfsmonitor = "${command('ran')}"\n`);
+  commitAll(dir);
+  const clone = join(dir, '.git', 'clone');
+  git(dir, '-c', 'protocol.file.allow=always', 'clone', '--quiet', dir, clone);
+
+  assert.equal(await collectGitState(join(clone, 'inner', 'wt')), null);
+  assert.equal(await collectGitState(join(clone, 'inner')), null);
+  assert.equal(existsSync(marker('ran')), false);
+});
+
+test('a change under a long path shows the marker', { skip: process.platform !== 'win32' }, async (t) => {
+  const { dir } = fixture(t);
+  const deep = join(dir, 'd'.repeat(120), 'e'.repeat(120));
+  mkdirSync(deep, { recursive: true });
+  writeFileSync(join(deep, 'untracked.txt'), 'new');
+
+  assert.equal((await collectGitState(dir))?.dirty, true);
 });

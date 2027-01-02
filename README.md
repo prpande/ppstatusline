@@ -12,7 +12,7 @@ Personal-use project. See `docs/design/2026-04-26-statusline-design.md` for the 
 ## Requirements
 
 - Node 20+ (built and tested on 24)
-- Git for Windows (`git` on PATH)
+- Git for Windows 2.38 or later (`git` on PATH)
 - GitHub CLI (`gh` on PATH, authenticated) — only needed for the PR segment; otherwise it just hides
 - A Nerd Font installed and configured in your terminal (e.g. `CaskaydiaCove Nerd Font`) — only required for the orange git glyph in the repo segment; everything else is plain emoji
 

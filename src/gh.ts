@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { findProgram } from './programs.ts';
+import { findProgram, offlineEnv } from './programs.ts';
 import type { PrInfo, PrState } from './types.js';
 
 const execFileP = promisify(execFile);
@@ -33,12 +33,13 @@ function deriveState(pr: GhPrJson): PrState {
   return 'OPEN_PASSING';
 }
 
+/** The branch's PR, null when gh answers that there is none, undefined when gh gives no answer. */
 export async function fetchPrInfo(
   cwd: string,
   branch: string,
-): Promise<PrInfo | null> {
+): Promise<PrInfo | null | undefined> {
   const gh = findProgram('gh');
-  if (!gh) return null;
+  if (!gh) return undefined;
   try {
     const { stdout } = await execFileP(
       gh,
@@ -52,14 +53,16 @@ export async function fetchPrInfo(
         '--limit',
         '1',
       ],
-      { cwd, windowsHide: true },
+      { cwd, env: offlineEnv(), windowsHide: true },
     );
     const arr = JSON.parse(stdout.trim()) as GhPrJson[];
-    if (!arr.length || !arr[0]) return null;
+    if (!Array.isArray(arr)) return undefined;
+    if (arr.length === 0) return null;
     const pr = arr[0];
+    if (typeof pr?.number !== 'number') return undefined;
     return { number: pr.number, url: pr.url, state: deriveState(pr) };
   } catch {
-    // gh not installed, not authed, network error, etc. — silently no PR.
-    return null;
+    // gh not authed, network error, unreadable output, etc.
+    return undefined;
   }
 }

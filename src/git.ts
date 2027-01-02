@@ -1,17 +1,134 @@
 import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { findProgram } from './programs.ts';
+import { findProgram, offlineEnv } from './programs.ts';
 import type { GitState } from './types.js';
 
 const execFileP = promisify(execFile);
 
-async function runGit(cwd: string, args: string[]): Promise<string | null> {
+function gitEnv(): NodeJS.ProcessEnv {
+  const env = offlineEnv();
+  // It makes `git config` read that one file instead of the repository's.
+  delete env.GIT_CONFIG;
+  return env;
+}
+
+// git drops these when it enters a submodule, so the caller's values must not point a submodule read elsewhere.
+function submoduleEnv(): NodeJS.ProcessEnv {
+  const env = gitEnv();
+  for (const key of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_COMMON_DIR', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY']) delete env[key];
+  return env;
+}
+
+async function execGit(cwd: string, args: string[], env: NodeJS.ProcessEnv = gitEnv(), maxBuffer = 1024 * 1024): Promise<string> {
   const git = findProgram('git');
-  if (!git) return null;
+  if (!git) throw new Error('git not found');
+  // Without --no-optional-locks, `status` takes index.lock to refresh the index, and a killed run leaves the lock behind.
+  const { stdout } = await execFileP(
+    git,
+    ['--no-optional-locks', '-c', 'safe.bareRepository=explicit', ...args],
+    { cwd, env, windowsHide: true, maxBuffer },
+  );
+  return stdout;
+}
+
+async function runGit(cwd: string, args: string[]): Promise<string | null> {
   try {
-    // Without the flag, `status` takes index.lock to refresh the index, and a killed run leaves the lock behind.
-    const { stdout } = await execFileP(git, ['--no-optional-locks', ...args], { cwd, windowsHide: true });
-    return stdout.trim();
+    return (await execGit(cwd, args)).trim();
+  } catch {
+    return null;
+  }
+}
+
+type FilterSetting = { scope: string; name: string; key: string; value: string | undefined };
+
+const USER_SCOPES = new Set(['system', 'global', 'command']);
+const MAX_SUBMODULE_DEPTH = 20;
+const MAX_INDEX_LISTING = 256 * 1024 * 1024;
+
+async function filterSettingsOf(dir: string, env: NodeJS.ProcessEnv): Promise<FilterSetting[]> {
+  let out: string;
+  try {
+    out = await execGit(dir, ['config', '-z', '--show-scope', '--get-regexp', '^filter\\..*\\.(clean|process|required)$'], env);
+  } catch (err) {
+    if ((err as { code?: unknown }).code === 1) return [];
+    throw err;
+  }
+  const fields = out.split('\0');
+  const settings: FilterSetting[] = [];
+  for (let i = 0; i + 1 < fields.length; i += 2) {
+    const entry = fields[i + 1]!;
+    const newline = entry.indexOf('\n');
+    const variable = newline < 0 ? entry : entry.slice(0, newline);
+    const dot = variable.lastIndexOf('.');
+    settings.push({
+      scope: fields[i]!,
+      name: variable.slice('filter.'.length, dot),
+      key: variable.slice(dot + 1),
+      value: newline < 0 ? undefined : entry.slice(newline + 1),
+    });
+  }
+  return settings;
+}
+
+async function submodulesOf(dir: string, env: NodeJS.ProcessEnv): Promise<string[]> {
+  const out = await execGit(dir, ['-c', 'core.fsmonitor=', '-c', 'core.longpaths=true', 'ls-files', '--stage', '--full-name', '-z', '--', ':/'], env, MAX_INDEX_LISTING);
+  const paths = new Set<string>();
+  for (const entry of out.split('\0')) {
+    if (!entry.startsWith('160000 ')) continue;
+    const path = entry.slice(entry.indexOf('\t') + 1);
+    // A name that is not UTF-8 cannot be opened from here, though git can enter it.
+    if (path.includes('\ufffd')) throw new Error('unreadable submodule path');
+    paths.add(path);
+  }
+  return [...paths];
+}
+
+// The filter settings of a work tree and of every checked-out submodule, the work tree's own last.
+async function collectFilterSettings(
+  dir: string,
+  top: string | Promise<string>,
+  env: NodeJS.ProcessEnv,
+  depth: number,
+): Promise<FilterSetting[]> {
+  if (depth > MAX_SUBMODULE_DEPTH) throw new Error('submodules nested too deeply');
+  const [root, own, paths] = await Promise.all([top, filterSettingsOf(dir, env), submodulesOf(dir, env)]);
+  const nested = await Promise.all(
+    paths
+      .map((path) => join(root, path))
+      .filter((path) => existsSync(join(path, '.git')))
+      .map((path) => collectFilterSettings(path, path, submoduleEnv(), depth + 1)),
+  );
+  return [...nested.flat(), ...own];
+}
+
+// `-c` arguments that leave `status` only the filter commands set by the user.
+function filterOverrides(settings: FilterSetting[]): string[] {
+  const refused = new Set(settings.filter((s) => !USER_SCOPES.has(s.scope)).map((s) => s.name));
+  const args: string[] = [];
+  for (const name of refused) {
+    if (name.includes('=')) throw new Error('filter name cannot be overridden');
+    const named = settings.filter((s) => s.name === name);
+    const user = (key: string) => named.filter((s) => s.key === key && USER_SCOPES.has(s.scope)).at(-1);
+    const clean = user('clean')?.value ?? '';
+    const processCommand = user('process')?.value ?? '';
+    // git ignores `clean` once `process` is set, even to empty, so `process` is passed only when some scope has it.
+    const hasProcess = named.some((s) => s.key === 'process');
+    const runs = hasProcess ? processCommand !== '' : clean !== '';
+    const required = user('required');
+    args.push('-c', `filter.${name}.clean=${clean}`);
+    if (hasProcess) args.push('-c', `filter.${name}.process=${processCommand}`);
+    // With nothing to run, `required` makes git fail rather than compare unfiltered content.
+    args.push('-c', `filter.${name}.required=${!runs ? 'true' : required ? (required.value ?? 'true') : 'false'}`);
+  }
+  return args;
+}
+
+async function readStatus(cwd: string, settings: Promise<FilterSetting[]>, fsmonitor: string): Promise<string | null> {
+  try {
+    const overrides = filterOverrides(await settings);
+    return await runGit(cwd, ['-c', fsmonitor, '-c', 'core.longpaths=true', ...overrides, 'status', '--porcelain']);
   } catch {
     return null;
   }
@@ -34,11 +151,17 @@ function parseOriginUrl(url: string | null): string | null {
 }
 
 export async function collectGitState(cwd: string): Promise<GitState | null> {
-  const [inside, watcher] = await Promise.all([
-    runGit(cwd, ['rev-parse', '--is-inside-work-tree']),
-    runGit(cwd, ['config', '--type=bool-or-str', '--get', 'core.fsmonitor']),
-  ]);
-  if (inside !== 'true') return null;
+  // Only the final newline is cut, since a folder name may end in a space.
+  const topLevel = execGit(cwd, ['rev-parse', '--is-inside-work-tree', '--show-toplevel']).then(
+    (out) => /^true\n([\s\S]+)\n$/.exec(out)?.[1] ?? '',
+    () => '',
+  );
+  // Started before the top folder is known, so `status` does not wait for one more round of calls.
+  const filters = collectFilterSettings(cwd, topLevel, gitEnv(), 0);
+  // A failure is handled where `status` awaits it; outside a work tree nothing does.
+  filters.catch(() => {});
+  const [top, watcher] = await Promise.all([topLevel, runGit(cwd, ['config', '--type=bool-or-str', '--get', 'core.fsmonitor'])]);
+  if (!top) return null;
 
   // `status` runs a command named in core.fsmonitor, so it is given only `true` or empty, which is off.
   const fsmonitor = `core.fsmonitor=${watcher === 'true' ? 'true' : ''}`;
@@ -46,7 +169,7 @@ export async function collectGitState(cwd: string): Promise<GitState | null> {
   const [branch, originUrl, status, aheadBehind] = await Promise.all([
     runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']),
     runGit(cwd, ['remote', 'get-url', 'origin']),
-    runGit(cwd, ['-c', fsmonitor, 'status', '--porcelain']),
+    readStatus(cwd, filters, fsmonitor),
     // ahead\tbehind. Returns null if no upstream is tracked.
     runGit(cwd, ['rev-list', '--left-right', '--count', '@{u}...HEAD']),
   ]);

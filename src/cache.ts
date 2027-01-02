@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { fetchPrInfo } from './gh.js';
+import { fetchPrInfo } from './gh.ts';
 import type { PrInfo } from './types.js';
 
 type CacheRecord = {
@@ -35,10 +35,12 @@ function readCache(path: string): CacheRecord | null {
   }
 }
 
-export function writeCacheAtomic(path: string, record: CacheRecord): void {
+/** An undefined value keeps the one already in the file. */
+export function writeCacheAtomic(path: string, record: { value: PrInfo | null | undefined; fetchedAt: number }): void {
+  const value = record.value === undefined ? (readCache(path)?.value ?? null) : record.value;
   mkdirSync(dirname(path), { recursive: true });
   const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(record), 'utf8');
+  writeFileSync(tmp, JSON.stringify({ value, fetchedAt: record.fetchedAt }), 'utf8');
   renameSync(tmp, path);
 }
 
@@ -71,7 +73,7 @@ export async function getOrRefreshPr(opts: GetPrOpts): Promise<PrInfo | null> {
     // Cold path: synchronous fetch.
     const value = await fetchPrInfo(opts.cwd, opts.branch);
     writeCacheAtomic(path, { value, fetchedAt: now });
-    return value;
+    return value ?? null;
   }
 
   if (now - cached.fetchedAt < ttlMs) {
