@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { cachePathFor } from '../src/cache.ts';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
-const UNPRINTABLE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/;
+const UNPRINTABLE = /[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069\u061c\u200e\u200f]/;
 // The colour and link codes the status line writes itself.
 const OWN_CODES = /\x1b\[[\d;]*m|\x1b\]8;;[^\x00-\x1f]*\x1b\\/g;
 
@@ -28,7 +28,7 @@ test('control characters from outside never reach stdout', (t) => {
   const repo = join(dir, 'repo');
   mkdirSync(repo);
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, env });
-  const branch = 'to\u202epic\u009b';
+  const branch = 'to\u202epic\u009b\u061c';
   const originUrl = 'https://example.invalid/own\x1b[2Jer/na\x07me';
   git('init', '--quiet');
   git('symbolic-ref', 'HEAD', `refs/heads/${branch}`);
@@ -41,9 +41,9 @@ test('control characters from outside never reach stdout', (t) => {
     const value = { number: '4\x1b[2J2', url, state: 'OPEN_PASSING' };
     writeFileSync(cache, JSON.stringify({ value, fetchedAt: Date.now() }));
     const payload = {
-      model: { display_name: 'Op\x07us' },
+      model: { display_name: 'Op\x07u\u200es' },
       session_name: 'na\x1b]0;title\x07me\u2066',
-      workspace: { current_dir: repo, git_worktree: 'work\rtree' },
+      workspace: { current_dir: repo, git_worktree: 'work\r\u200ftree' },
     };
     return execFileSync(process.execPath, [join(dist, 'index.js')], { env, input: JSON.stringify(payload), encoding: 'utf8' });
   };

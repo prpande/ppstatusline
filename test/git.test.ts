@@ -303,6 +303,62 @@ test('a filter name that cannot be overridden leaves status unrun', async (t) =>
   assert.equal(state?.dirty, true);
 });
 
+// A byte that is not UTF-8 cannot be written through `git config`, so the file is appended to as bytes.
+function appendFilter(config: string, name: Buffer, command: Buffer): void {
+  const parts = ['[filter "', name, '"]\n\tclean = "', command, '"\n'];
+  appendFileSync(config, Buffer.concat(parts.map((part) => Buffer.from(part))));
+}
+
+const NOT_UTF8 = Buffer.from([0xff]);
+
+test('a repository filter whose name is not UTF-8 is not run', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  const attributes = Buffer.concat([Buffer.from('*.txt filter='), NOT_UTF8, Buffer.from('\n')]);
+  writeFileSync(join(dir, '.git', 'info', 'attributes'), attributes);
+  appendFilter(join(dir, '.git', 'config'), NOT_UTF8, Buffer.from(command('ran')));
+  changeStat(join(dir, 'tracked.txt'));
+  git(dir, '--no-optional-locks', 'status', '--porcelain');
+  assert.equal(existsSync(marker('ran')), true, 'a plain status must run this command');
+  rmSync(marker('ran'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
+test('a user filter command that is not UTF-8 leaves status unrun', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'f');
+  globalConfig(dir);
+  const value = Buffer.concat([Buffer.from(`${command('user-ran')} '`), NOT_UTF8, Buffer.from("'")]);
+  appendFilter(join(dir, '.git', 'home', '.gitconfig'), Buffer.from('f'), value);
+  git(dir, 'config', 'filter.f.clean', command('repo-ran'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('user-ran')), false);
+  assert.equal(existsSync(marker('repo-ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
+test('a repository filter whose name holds wildcard characters is not run', async (t) => {
+  const { dir, marker, command } = fixture(t);
+  useFilter(dir, 'a*?[x]');
+  git(dir, 'config', 'filter.a*?[x].clean', command('ran'));
+  // A file that the override argument would match if it were expanded as a wildcard.
+  writeFileSync(join(dir, 'filter.a1x.clean='), '');
+  git(dir, '--no-optional-locks', 'status', '--porcelain');
+  assert.equal(existsSync(marker('ran')), true, 'a plain status must run this command');
+  rmSync(marker('ran'));
+  changeStat(join(dir, 'tracked.txt'));
+
+  const state = await collectGitState(dir);
+
+  assert.equal(existsSync(marker('ran')), false);
+  assert.equal(state?.dirty, true);
+});
+
 test('submodules nested past 20 levels do not show as clean', async (t) => {
   const { dir } = fixture(t);
   const levels = [dir];
@@ -467,6 +523,17 @@ test('a staged removal of the last gitlink shows the marker', async (t) => {
   assert.equal(await dirtyOf(dir), false);
   git(dir, 'update-index', '--force-remove', 'sub');
   remove(sub);
+
+  assert.equal(await dirtyOf(dir), true);
+});
+
+test('a change inside a submodule shows the marker when the caller asks for literal pathspecs', async (t) => {
+  const { dir, sub } = withSubmodule(t);
+  t.after(() => {
+    delete process.env.GIT_LITERAL_PATHSPECS;
+  });
+  writeFileSync(join(sub, 'untracked.txt'), 'new');
+  process.env.GIT_LITERAL_PATHSPECS = '1';
 
   assert.equal(await dirtyOf(dir), true);
 });

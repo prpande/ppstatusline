@@ -11,6 +11,8 @@ function gitEnv(): NodeJS.ProcessEnv {
   const env = offlineEnv();
   // It makes `git config` read that one file instead of the repository's.
   delete env.GIT_CONFIG;
+  // Each changes what a pathspec such as `:/` matches.
+  for (const key of ['GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS']) delete env[key];
   return env;
 }
 
@@ -61,6 +63,8 @@ async function filterSettingsOf(dir: string, env: NodeJS.ProcessEnv): Promise<Fi
     const entry = fields[i + 1]!;
     const newline = entry.indexOf('\n');
     const variable = newline < 0 ? entry : entry.slice(0, newline);
+    // A name or value that is not UTF-8 cannot be passed back to git unchanged.
+    if (entry.includes('\ufffd')) throw new Error('unreadable filter setting');
     const dot = variable.lastIndexOf('.');
     settings.push({
       scope: fields[i]!,
